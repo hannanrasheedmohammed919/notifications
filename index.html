@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Notifications</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1b1f24; --mut:#5b6470; --line:#dde1e6; --acc:#1f6feb; --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1115; --card:#181b21; --ink:#e6e8eb; --mut:#9aa3ad; --line:#2a2f37; --acc:#4c8dff; --ok:#3fb950; --bad:#ff6b6b; --warn:#d29922; } }
+  * { box-sizing:border-box } body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif }
+  main { max-width:520px; margin:0 auto; padding:20px 16px 48px }
+  h1 { font-size:22px; margin:0 0 16px }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:14px }
+  label { display:block; font-size:13px; color:var(--mut); margin:10px 0 4px }
+  input, textarea { width:100%; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--bg); color:var(--ink); font:inherit }
+  button { margin-top:12px; width:100%; padding:12px; border:0; border-radius:8px; background:var(--acc); color:#fff; font:600 16px system-ui; cursor:pointer }
+  .st { margin-top:10px; font-size:14px; white-space:pre-wrap } .ok { color:var(--ok) } .bad { color:var(--bad) } .warn { color:var(--warn) }
+</style>
+</head>
+<body>
+<main>
+  <h1>Notifications</h1>
+
+  <section>
+    <label>Supabase URL</label><input id="sbUrl" placeholder="https://xxxx.supabase.co">
+    <label>Publishable key</label><input id="sbKey" placeholder="sb_publishable_...">
+    <button id="subBtn">Save &amp; allow notifications</button>
+    <div id="subSt" class="st"></div>
+  </section>
+
+  <section>
+    <label>Message</label><textarea id="msg" rows="3" placeholder="Type a message…"></textarea>
+    <button id="sendBtn">Send</button>
+    <div id="sendSt" class="st"></div>
+  </section>
+</main>
+<script>
+const VAPID_PUBLIC = 'BDvVpB-Se3n1t9yANeBPrbEOn3Vh_Dgbd6zPn-p8yGzZi-6yuI9W0Zs_IcBNsPLJgnzFt9Vd-8crtSahoYUaXkA';
+const $ = id => document.getElementById(id);
+const say = (el, msg, cls) => { el.textContent = msg; el.className = 'st ' + (cls || ''); };
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+// URL + key are saved in this browser, so you type them only once.
+$('sbUrl').value = store.get('kzpush_url') || '';
+$('sbKey').value = store.get('kzpush_key') || '';
+
+function cfg() {
+  const url = $('sbUrl').value.trim().replace(/\/+$/, ''), key = $('sbKey').value.trim();
+  if (!url || !key) throw new Error('Type the Supabase URL and publishable key first.');
+  store.set('kzpush_url', url); store.set('kzpush_key', key);
+  const headers = { apikey: key, 'Content-Type': 'application/json' };
+  if (key.startsWith('eyJ')) headers.Authorization = 'Bearer ' + key;   // old-style anon key
+  return { url, headers };
+}
+const toBytes = s => { const p = '='.repeat((4 - s.length % 4) % 4); const r = atob((s + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(r, c => c.charCodeAt(0)); };
+const toB64 = buf => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+if (location.protocol === 'file:') say($('subSt'), 'Opened as a file from your PC. Upload this folder to Cloudflare and open it from your website instead.', 'bad');
+
+$('subBtn').onclick = async () => {
+  try {
+    const c = cfg();
+    if (location.protocol === 'file:') throw new Error('Opened as a file from your PC. Open it from your Cloudflare website (https://...) instead.');
+    if (!('serviceWorker' in navigator) || !('PushManager' in window))
+      throw new Error(isIOS ? 'On iPhone: tap Share → "Add to Home Screen", open it from the home screen icon, then try again.' : 'This browser cannot do notifications.');
+    say($('subSt'), 'Working…', 'warn');
+    if (await Notification.requestPermission() !== 'granted')
+      throw new Error('Notifications are blocked. Tap the icon left of the address bar → Notifications → Allow, then try again.');
+    const reg = await navigator.serviceWorker.register('sw.js');
+    await navigator.serviceWorker.ready;
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && sub.options && sub.options.applicationServerKey && toB64(sub.options.applicationServerKey) !== VAPID_PUBLIC) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: toBytes(VAPID_PUBLIC) });
+    const j = sub.toJSON();
+    const r = await fetch(c.url + '/rest/v1/push_subs', {
+      method: 'POST', headers: { ...c.headers, Prefer: 'resolution=ignore-duplicates,return=minimal' },
+      body: JSON.stringify({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth, user_agent: navigator.userAgent.slice(0, 200) })
+    });
+    if (!r.ok) throw new Error('Could not save to Supabase (' + r.status + '): ' + await r.text());
+    say($('subSt'), '✓ Done. This browser will get notifications, even after you close it.', 'ok');
+  } catch (e) { say($('subSt'), e.message, 'bad'); }
+};
+
+$('sendBtn').onclick = async () => {
+  try {
+    const c = cfg(), body = $('msg').value.trim();
+    if (!body) throw new Error('Type a message first.');
+    say($('sendSt'), 'Sending…', 'warn');
+    const r = await fetch(c.url + '/functions/v1/send-push', { method: 'POST', headers: c.headers, body: JSON.stringify({ title: 'Kidzink', body }) });
+    const out = await r.json().catch(() => ({}));
+    if (r.status === 404) throw new Error('The "send-push" function is not in Supabase yet.');
+    if (r.status === 401) throw new Error('Supabase said 401. Open the send-push function → turn OFF "Verify JWT" → Save.');
+    if (!r.ok) throw new Error(out.error || out.message || 'Error ' + r.status);
+    say($('sendSt'), '✓ Sent to ' + out.sent + ' browser(s).' + (out.errors && out.errors.length ? '\nProblems: ' + out.errors.join(', ') : ''), out.sent ? 'ok' : 'warn');
+    $('msg').value = '';
+  } catch (e) { say($('sendSt'), e.message, 'bad'); }
+};
+</script>
+</body>
+</html>
